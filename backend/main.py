@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Form, Request
+from fastapi import FastAPI, Form, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
 from twilio.rest import Client
 from twilio.twiml.voice_response import VoiceResponse, Gather
@@ -9,6 +9,9 @@ from dotenv import load_dotenv
 import urllib.parse
 from datetime import datetime
 import requests
+from fastapi.middleware.cors import CORSMiddleware
+import asyncio
+import json
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -18,6 +21,14 @@ load_dotenv()
 
 app = FastAPI()
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 # Twilio credentials
 TWILIO_SID = os.getenv("TWILIO_SID")
 TWILIO_AUTH = os.getenv("TWILIO_AUTH")
@@ -26,6 +37,35 @@ client = Client(TWILIO_SID, TWILIO_AUTH)
 
 # OpenAI API key
 openai.api_key = os.getenv("OPENAI_API_KEY")
+
+class ConnectionManager:
+    def __init__(self):
+        self.active_connections: List[WebSocket] = []
+
+    async def connect(self, websocket: WebSocket):
+        await websocket.accept()
+        self.active_connections.append(websocket)
+
+    def disconnect(self, websocket: WebSocket):
+        self.active_connections.remove(websocket)
+
+    async def broadcast(self, message: str):
+        for connection in self.active_connections:
+            try:
+                await connection.send_text(message)
+            except:
+                self.disconnect(connection)
+
+manager = ConnectionManager()
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
+    await manager.connect(websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        manager.disconnect(websocket)
 
 # Get ngrok public URL automatically
 def get_ngrok_url():
@@ -71,6 +111,123 @@ def update_conversation_context(call_sid, role, content):
     # Keep only last 6 messages to avoid context overflow
     if len(conversations[call_sid]["messages"]) > 6:
         conversations[call_sid]["messages"] = conversations[call_sid]["messages"][-6:]
+
+# Add this endpoint to handle incoming calls
+@app.post("/incoming_call")
+@app.get("/incoming_call")  # Support both GET and POST for Twilio webhooks
+async def handle_incoming_call(request: Request):  # Added async here
+    """
+    Handle incoming calls to your Twilio number
+    """
+    try:
+        # Get form data from Twilio
+        form_data = dict(await request.form())
+        call_sid = form_data.get("CallSid", f"incoming_{datetime.now().timestamp()}")
+        from_number = form_data.get("From", "Unknown")
+        
+        logger.info(f"📞 Incoming call from: {from_number}, Call SID: {call_sid}")
+        
+        # Generate welcome message using OpenAI
+        welcome_messages = [
+            {"role": "system", "content": "You are a friendly AI assistant answering an incoming phone call. Greet the caller warmly and ask how you can help them. Keep it concise (10-20 words)."},
+            {"role": "user", "content": "Create a welcoming greeting for an incoming call."}
+        ]
+        
+        response = openai.chat.completions.create(
+            model="gpt-3.5-turbo",
+            messages=welcome_messages,
+            max_tokens=50
+        )
+        welcome_text = response.choices[0].message.content
+        
+        logger.info(f"🤖 Welcome message: {welcome_text}")
+        
+        # Initialize conversation context for this call
+        update_conversation_context(call_sid, "assistant", welcome_text)
+        
+        # Create TwiML response
+        vr = VoiceResponse()
+        
+        # Speak welcome message
+        vr.say(welcome_text, voice="alice", language="en-US")
+        
+        # Get the current ngrok URL
+        base_url = get_ngrok_url()
+        
+        # Gather speech input from caller
+        gather = Gather(
+            input="speech", 
+            action=f"{base_url}/process_speech?call_sid={call_sid}", 
+            method="POST",
+            timeout=5,
+            speechTimeout="auto",
+            enhanced=True
+        )
+        vr.append(gather)
+        
+        # If no input, redirect to keep the call alive
+        vr.redirect(f"{base_url}/incoming_call_fallback?call_sid={call_sid}")
+        
+        return Response(content=str(vr), media_type="application/xml")
+        
+    except Exception as e:
+        logger.error(f"❌ Error handling incoming call: {str(e)}")
+        # Fallback response if something goes wrong
+        vr = VoiceResponse()
+        vr.say("Thank you for calling. Please hold while we connect you.", voice="alice")
+        # Get the current ngrok URL
+        base_url = get_ngrok_url()
+        vr.redirect(f"{base_url}/incoming_call_fallback?call_sid=error_{datetime.now().timestamp()}")
+        return Response(content=str(vr), media_type="application/xml")
+
+@app.post("/incoming_call_fallback")
+@app.get("/incoming_call_fallback")
+def incoming_call_fallback(call_sid: str):
+    """
+    Fallback handler for incoming calls when no speech is detected
+    """
+    vr = VoiceResponse()
+    
+    # Get the current ngrok URL
+    base_url = get_ngrok_url()
+    
+    retry_text = "I didn't hear anything. Please speak after the tone."
+    vr.say(retry_text, voice="alice", language="en-US")
+    
+    # Gather speech input again
+    gather = Gather(
+        input="speech", 
+        action=f"{base_url}/process_speech?call_sid={call_sid}", 
+        method="POST",
+        timeout=5,
+        speechTimeout="auto",
+        enhanced=True
+    )
+    vr.append(gather)
+    
+    # If no input again, give one more chance then hang up
+    vr.redirect(f"{base_url}/incoming_call_goodbye?call_sid={call_sid}")
+    
+    return Response(content=str(vr), media_type="application/xml")
+
+@app.post("/incoming_call_goodbye")
+@app.get("/incoming_call_goodbye")
+def incoming_call_goodbye(call_sid: str):
+    """
+    Final goodbye message for incoming calls with no input
+    """
+    vr = VoiceResponse()
+    
+    goodbye_text = "I'm sorry, I still couldn't hear you. Please call back again. Goodbye."
+    vr.say(goodbye_text, voice="alice", language="en-US")
+    vr.hangup()
+    
+    # Clean up conversation data
+    if call_sid in conversations:
+        del conversations[call_sid]
+        logger.info(f"🧹 Cleaned up conversation data for call: {call_sid}")
+    
+    return Response(content=str(vr), media_type="application/xml")
 
 @app.post("/call")
 def make_call(to_number: str = Form(...), message: str = Form(...)):
@@ -119,6 +276,7 @@ def make_call(to_number: str = Form(...), message: str = Form(...)):
         return {"status": "error", "message": str(e)}
 
 @app.get("/twiml")
+@app.post("/twiml")  # Add this line to accept POST requests
 def twiml(text: str, call_sid: str):
     """
     Returns TwiML for the AI response and gathers speech input
@@ -152,13 +310,8 @@ def twiml(text: str, call_sid: str):
 
 @app.post("/process_speech")
 async def process_speech(request: Request, call_sid: str):
-    """
-    Process user speech and generate AI response
-    """
     try:
-        # Get the current ngrok URL
         base_url = get_ngrok_url()
-        
         form = await request.form()
         speech_result = form.get("SpeechResult", "")
         confidence = form.get("Confidence", "0")
@@ -167,14 +320,22 @@ async def process_speech(request: Request, call_sid: str):
         logger.info(f"🗣️  User said: {speech_result}")
         logger.info(f"📊 Confidence: {confidence}")
         
+        # Broadcast user message
+        if speech_result and float(confidence) > 0.3:
+            user_message = {
+                "call_sid": call_sid,
+                "speaker": "User",
+                "message": speech_result,
+                "timestamp": datetime.now().isoformat()
+            }
+            await manager.broadcast(json.dumps(user_message))
+        
         vr = VoiceResponse()
         
         if speech_result and float(confidence) > 0.3:
-            # Get conversation context and update with user message
             messages = get_conversation_context(call_sid)
             update_conversation_context(call_sid, "user", speech_result)
             
-            # Generate AI response
             response = openai.chat.completions.create(
                 model="gpt-3.5-turbo",
                 messages=messages,
@@ -186,10 +347,17 @@ async def process_speech(request: Request, call_sid: str):
             
             logger.info(f"🤖 AI responding: {ai_text}")
             
-            # Speak AI response
+            # Broadcast AI response
+            ai_message = {
+                "call_sid": call_sid,
+                "speaker": "AI",
+                "message": ai_text,
+                "timestamp": datetime.now().isoformat()
+            }
+            await manager.broadcast(json.dumps(ai_message))
+            
             vr.say(ai_text, voice="alice", language="en-US")
             
-            # Gather next speech input
             gather = Gather(
                 input="speech", 
                 action=f"{base_url}/process_speech?call_sid={call_sid}", 
@@ -200,11 +368,9 @@ async def process_speech(request: Request, call_sid: str):
             )
             vr.append(gather)
             
-            # Redirect if no input
             vr.redirect(f"{base_url}/twiml?text={urllib.parse.quote('Please continue speaking.')}&call_sid={call_sid}")
             
         else:
-            # Low confidence or no speech
             logger.warning("⚠️  Low confidence or no speech detected")
             retry_text = "I didn't quite catch that. Could you please repeat?"
             vr.say(retry_text, voice="alice", language="en-US")
@@ -240,6 +406,15 @@ async def call_status(request: Request):
     
     logger.info(f"📞 Call Status Update - SID: {call_sid}, Status: {status}")
     
+    # Broadcast call status update
+    status_message = {
+        "type": "call_status",
+        "call_sid": call_sid,
+        "status": status,
+        "timestamp": datetime.now().isoformat()
+    }
+    await manager.broadcast(json.dumps(status_message))
+    
     # Clean up conversation data when call ends
     if status in ["completed", "failed", "busy", "no-answer"]:
         if call_sid in conversations:
@@ -248,6 +423,20 @@ async def call_status(request: Request):
     
     return {"status": "ok"}
 
+# Add this endpoint to handle manual call termination
+@app.post("/end_call")
+async def end_call(call_sid: str = Form(...)):
+    """
+    End an ongoing call
+    """
+    try:
+        call = client.calls(call_sid).update(status="completed")
+        logger.info(f"✅ Call ended manually - SID: {call_sid}")
+        return {"status": "call ended"}
+    except Exception as e:
+        logger.error(f"❌ Error ending call: {str(e)}")
+        return {"status": "error", "message": str(e)}
+    
 @app.get("/health")
 def health_check():
     """Health check endpoint"""

@@ -1,0 +1,6 @@
+twilio
+dotenv
+openai
+uvicorn
+fastapi
+python-multipart
