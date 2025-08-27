@@ -1,58 +1,42 @@
-from fastapi import FastAPI
-import pjsua as pj
-import threading
+from fastapi import FastAPI, Form, Request
+from fastapi.responses import Response
+from twilio.rest import Client
+from twilio.twiml.voice_response import VoiceResponse, Gather
+import openai
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
 
 app = FastAPI()
 
-# ========== SIP CONFIG ==========
-SIP_USER = "manojrajgopalachar"        # replace with your Linphone username
-SIP_PASS = "Manoj@2002"        # replace with your Linphone password
-SIP_DOMAIN = "sip.linphone.org"   # Linphone SIP server
-# ================================
+# Twilio credentials
+TWILIO_SID = os.getenv("TWILIO_SID")
+TWILIO_AUTH = os.getenv("TWILIO_AUTH")
+TWILIO_NUMBER = os.getenv("TWILIO_NUMBER")
+client = Client(TWILIO_SID, TWILIO_AUTH)
 
-# Logging
-def log_cb(level, msg, length):
-    print(msg)
+# OpenAI API key
+openai.api_key = os.getenv("OPENAI_API_KEY")
 
-# Call callback
-class MyCallCallback(pj.CallCallback):
-    def __init__(self, call=None):
-        pj.CallCallback.__init__(self, call)
+@app.post("/call")
+def make_call(to_number: str = Form(...), message: str = Form(...)):
+    """
+    Make a call to the 'to_number' and speak the AI-generated message
+    """
 
-    def on_state(self):
-        print("Call with", self.call.info().remote_uri)
-        print("Call state:", self.call.info().state_text)
+    # Step 1: Generate AI response using new API
+    response = openai.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": message}]
+    )
+    ai_text = response.choices[0].message.content
 
-    def on_media_state(self):
-        if self.call.info().media_state == pj.MediaState.ACTIVE:
-            call_slot = self.call.info().conf_slot
-            pj.Lib.instance().conf_connect(call_slot, 0)
-            pj.Lib.instance().conf_connect(0, call_slot)
-            print("Media is active")
+    # Step 2: Make Twilio call
+    call = client.calls.create(
+        to=to_number,
+        from_=TWILIO_NUMBER,
+        twiml=f'<Response><Say>{ai_text}</Say></Response>'
+    )
 
-# Initialize SIP lib
-lib = pj.Lib()
-try:
-    lib.init(log_cfg=pj.LogConfig(level=3, callback=log_cb))
-    lib.create_transport(pj.TransportType.UDP, pj.TransportConfig(5060))
-    lib.start()
-
-    acc_cfg = pj.AccountConfig(SIP_DOMAIN, SIP_USER, SIP_PASS)
-    acc = lib.create_account(acc_cfg)
-    print("✅ Registered with SIP server:", acc.info().uri)
-
-except pj.Error as e:
-    print("❌ SIP Init Error:", str(e))
-
-@app.get("/")
-def root():
-    return {"status": "AI Call Dialer Backend Running"}
-
-@app.get("/call")
-def make_call(number: str):
-    try:
-        uri = f"sip:{number}@{SIP_DOMAIN}"
-        acc.make_call(uri, MyCallCallback())
-        return {"message": f"Calling {number} via SIP..."}
-    except Exception as e:
-        return {"error": str(e)}
+    return {"status": "call initiated", "call_sid": call.sid, "ai_text": ai_text}
